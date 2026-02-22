@@ -22,6 +22,38 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
   String? _fileName;
   bool _isUploading = false;
   bool _uploadSuccess = false;
+  bool _serverReachable = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkServerConnection();
+  }
+
+  Future<void> _checkServerConnection() async {
+    try {
+      final isReachable = await ApiService.healthCheckSimple();
+      if (mounted) {
+        setState(() {
+          _serverReachable = isReachable;
+        });
+        if (!isReachable) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Warning: Backend server (${ApiService.baseUrl}) is not reachable. '
+                'Please check if the server is running.',
+              ),
+              backgroundColor: Colors.orange,
+              duration: const Duration(seconds: 4),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      print('Server health check failed: $e');
+    }
+  }
 
   Future<void> _pickResume() async {
     try {
@@ -72,8 +104,14 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
     try {
       String email = widget.userData['email'] ?? '';
       
+      print('=== Starting Resume Upload ===');
+      print('Email: $email');
+      print('Platform: ${kIsWeb ? "Web" : "Mobile/Desktop"}');
+      print('File name: $_fileName');
+      
       // For web platform, we need to handle differently
       if (kIsWeb && _selectedPlatformFile != null && _selectedPlatformFile!.bytes != null) {
+        print('Uploading via bytes for web platform');
         // Create temporary file from bytes for web
         final response = await ApiService.uploadResumeBytes(
           email, 
@@ -81,28 +119,37 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
           _selectedPlatformFile!.name
         );
         
+        print('Response status code: ${response.statusCode}');
+        print('Response body: ${response.body}');
+        
         if (!mounted) return;
 
         if (response.statusCode == 200) {
           _handleUploadSuccess(response.body);
         } else {
-          _handleUploadError(response.body);
+          _handleUploadError('Server returned ${response.statusCode}: ${response.body}');
         }
       } else if (_selectedFile != null) {
+        print('Uploading via file for mobile/desktop platform');
         // For mobile/desktop platforms
         final response = await ApiService.uploadResume(email, _selectedFile!);
 
+        print('Response status code: ${response.statusCode}');
+        print('Response body: ${response.body}');
+        
         if (!mounted) return;
 
         if (response.statusCode == 200) {
           _handleUploadSuccess(response.body);
         } else {
-          _handleUploadError(response.body);
+          _handleUploadError('Server returned ${response.statusCode}: ${response.body}');
         }
       } else {
         throw Exception('No file selected or file data unavailable');
       }
     } catch (e) {
+      print('EXCEPTION in _uploadResume: $e');
+      
       setState(() {
         _isUploading = false;
       });
@@ -110,8 +157,9 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Error: $e'),
+          content: Text('Error: $e\n\nPlease make sure the backend server is running.'),
           backgroundColor: Colors.red,
+          duration: const Duration(seconds: 6),
         ),
       );
     }
@@ -124,10 +172,17 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
     });
     
     try {
-      final responseData = jsonDecode(responseBody);
+      // Debug: Print the raw response
+      print('=== Resume Upload Response ===');
+      print('Response Body: $responseBody');
       
-      // Check if parsing was successful
-      if (responseData['parsed_data'] != null && responseData['success'] == true) {
+      final responseData = jsonDecode(responseBody);
+      print('Parsed Response Data: $responseData');
+      print('Has parsed_data: ${responseData.containsKey('parsed_data')}');
+      print('Success flag: ${responseData['success']}');
+      print('==============================');
+      
+      // Check if parsing was successful      // Note: success can be true, false, or null      if (responseData['parsed_data'] != null && responseData['success'] == true) {
       final parsedData = responseData['parsed_data'];
       final jobRecommendations = responseData['job_recommendations'] ?? [];
       final atsScore = responseData['ats_score'] ?? {};
@@ -197,20 +252,65 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
           ),
         );
       } else {
-        // If no parsed data, show error
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(responseData['error'] ?? 'Failed to parse resume'),
-            backgroundColor: Colors.red,
-          ),
-        );
+        // If no parsed data, show error with detailed information
+        String errorMsg = responseData['error'] ?? 'Failed to parse resume';
+        String message = responseData['message']?.toString() ?? '';
+        
+        // Check for specific parser service unavailability
+        bool isParserUnavailable = message.toLowerCase().contains('parser service unavailable') ||
+                                   message.toLowerCase().contains('parser') && message.toLowerCase().contains('unavailable');
+        
+        print('ERROR: $errorMsg');
+        print('Message: $message');
+        print('Parser unavailable: $isParserUnavailable');
+        
+        if (!mounted) return;
+        
+        if (isParserUnavailable) {
+          // Show specific message for parser service issues
+          _showDialog(
+            title: 'Parser Service Unavailable',
+            message: 'Your resume was uploaded successfully, but the backend parsing service is currently unavailable.\n\n'
+                    'This usually means:\n'
+                    '• The Python PDF parser isn\'t running\n'
+                    '• Required libraries (PyPDF2, pdfplumber) aren\'t installed\n'
+                    '• The parser service crashed\n\n'
+                    'Please contact your administrator or try again later.',
+            isError: true,
+          );
+        } else {
+          // Generic error handling
+          String detailMsg = '';
+          
+          if (message.isNotEmpty) {
+            detailMsg = '\n$message';
+          }
+          if (responseData['parsed_data'] == null) {
+            detailMsg += '\n• No parsed data received from server';
+          }
+          if (responseData['success'] != true) {
+            detailMsg += '\n• Server returned success=${responseData['success']}';
+          }
+          
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('$errorMsg$detailMsg'),
+              backgroundColor: Colors.red,
+              duration: const Duration(seconds: 5),
+            ),
+          );
+        }
       }
     } catch (e) {
-      // If JSON parsing fails, show error
+      // If JSON parsing fails, show error with stack trace
+      print('EXCEPTION in _handleUploadSuccess: $e');
+      print('Response Body (on error): $responseBody');
+      
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Error processing resume: $e'),
+          content: Text('Error processing resume: $e\n\nPlease check if the server is running and try again.'),
           backgroundColor: Colors.orange,
+          duration: const Duration(seconds: 5),
         ),
       );
     }
@@ -226,6 +326,59 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
         content: Text('Upload failed: $errorMessage'),
         backgroundColor: Colors.red,
       ),
+    );
+  }
+
+  void _showDialog({
+    required String title,
+    required String message,
+    bool isError = false,
+  }) {
+    showDialog(
+      context: context,
+      builder: (BuildContext context) {
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(
+                isError ? Icons.error_outline : Icons.info_outline,
+                color: isError ? Colors.red : Colors.blue,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    color: isError ? Colors.red.shade700 : Colors.blue.shade700,
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Text(
+              message,
+              style: const TextStyle(fontSize: 14, height: 1.5),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Close'),
+            ),
+            if (isError)
+              TextButton(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  _checkServerConnection();
+                },
+                child: const Text('Check Server'),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -245,6 +398,48 @@ class _ResumeParserPageState extends State<ResumeParserPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            // Server Status Banner
+            if (!_serverReachable)
+              Container(
+                margin: const EdgeInsets.only(bottom: 16),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade50,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.red.shade200),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded, color: Colors.red.shade700, size: 24),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Server Offline',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: Colors.red.shade900,
+                            ),
+                          ),
+                          Text(
+                            'Backend at ${ApiService.baseUrl} is not responding',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.red.shade700,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _checkServerConnection,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
             // Header Section
             Container(
               padding: const EdgeInsets.all(24),
